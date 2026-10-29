@@ -11,8 +11,8 @@
 #include <time.h>
 #include <errno.h>
 #include <string.h>
-#include <unistd.h>
-#include <netinet/in.h>
+
+#include <hev-sys.h>
 #ifdef __linux__
 #include <netinet/udp.h>
 #endif
@@ -254,8 +254,9 @@ hev_socks5_udp_gso_probe (void)
     fd = hev_task_io_socket_socket (AF_INET, SOCK_DGRAM, 0);
     if (fd < 0)
         return 0;
-    res = setsockopt (fd, SOL_UDP, UDP_SEGMENT, &size, sizeof (size));
-    close (fd);
+    res = hev_task_io_socket_setsockopt (fd, SOL_UDP, UDP_SEGMENT, &size,
+                                         sizeof (size));
+    hev_task_io_close (fd);
 
     return (res == 0) ? 65535 : 0;
 }
@@ -514,7 +515,8 @@ hev_socks5_udp_recvmmsg_udp (HevSocks5UDP *self, HevSocks5UDPMsg *msgv,
     if (!HEV_SOCKS5 (self)->udp_associated) {
         struct sockaddr *saddr = mvec[0].msg_hdr.msg_name;
         socklen_t alen = mvec[0].msg_hdr.msg_namelen;
-        if (connect (fd, saddr, alen) < 0)
+        if (hev_task_io_socket_connect (fd, saddr, alen, task_io_yielder,
+                                        self) < 0)
             return -1;
         HEV_SOCKS5 (self)->udp_associated = 1;
     }
