@@ -8,6 +8,7 @@
  */
 
 #define _GNU_SOURCE
+#include <time.h>
 #include <errno.h>
 #include <string.h>
 #include <unistd.h>
@@ -28,6 +29,16 @@
 #include "hev-socks5-udp.h"
 
 #define UDP_BUF_SIZE 1500
+#define UDP_STREAM_TIME 2000
+
+typedef struct _HevSocks5UDPStage HevSocks5UDPStage;
+
+struct _HevSocks5UDPStage
+{
+    unsigned int stream_ts;
+    unsigned int replied : 1;
+    unsigned int established : 1;
+};
 
 /* The Windows recvmsg adapter returns Winsock flags (and rejects
  * WSAEMSGSIZE). A successful partial receive must also be discarded. */
@@ -66,6 +77,55 @@ task_io_yielder (HevTaskYieldType type, void *data)
     }
 
     return hev_socks5_task_io_yielder (type, data);
+}
+
+static unsigned int
+hev_socks5_udp_time_ms (void)
+{
+#ifdef _WIN32
+    return GetTickCount64 ();
+#else
+    struct timespec ts;
+
+    clock_gettime (CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+static void
+hev_socks5_udp_stage_init (HevSocks5UDP *self, HevSocks5UDPStage *stage)
+{
+    int timeout;
+
+    stage->replied = 0;
+    stage->established = 0;
+    stage->stream_ts = hev_socks5_udp_time_ms () + UDP_STREAM_TIME;
+
+    timeout = hev_socks5_get_udp_new_timeout ();
+    if (timeout >= hev_socks5_get_udp_timeout ()) {
+        stage->established = 1;
+        timeout = hev_socks5_get_udp_timeout ();
+    }
+    hev_socks5_set_timeout (HEV_SOCKS5 (self), timeout);
+}
+
+static void
+hev_socks5_udp_stage_update (HevSocks5UDP *self, HevSocks5UDPStage *stage,
+                             int replied)
+{
+    int timeout;
+
+    if (stage->established)
+        return;
+
+    stage->replied |= replied;
+    if (!stage->replied ||
+        ((int)(hev_socks5_udp_time_ms () - stage->stream_ts) < 0))
+        return;
+
+    stage->established = 1;
+    timeout = hev_socks5_get_udp_timeout ();
+    hev_socks5_set_timeout (HEV_SOCKS5 (self), timeout);
 }
 
 int
@@ -575,6 +635,7 @@ static int
 hev_socks5_udp_splicer (HevSocks5UDP *self, int fd_b)
 {
     HevTask *task = hev_task_self ();
+    HevSocks5UDPStage stage;
     int res_f = 1, res_b = 1;
     int bind = 0;
     void *buf;
@@ -587,6 +648,8 @@ hev_socks5_udp_splicer (HevSocks5UDP *self, int fd_b)
     buf = hev_malloc (UDP_BUF_SIZE * num * 2);
     if (!buf)
         return -1;
+
+    hev_socks5_udp_stage_init (self, &stage);
 
     fd_a = hev_socks5_udp_get_fd (self);
     if (hev_task_mod_fd (task, fd_a, POLLIN | POLLOUT) < 0)
@@ -618,6 +681,9 @@ hev_socks5_udp_splicer (HevSocks5UDP *self, int fd_b)
                 res_f = hev_socks5_udp_fwd_f (self, fd_b, buf, num, &bind);
             if (res_b >= 0)
                 res_b = hev_socks5_udp_fwd_b (self, fd_b, vec, num);
+
+            if (res_f > 0 || res_b > 0)
+                hev_socks5_udp_stage_update (self, &stage, res_b > 0);
 
             if (res_f > 0 || res_b > 0)
                 type = HEV_TASK_YIELD;
